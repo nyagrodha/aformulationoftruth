@@ -143,6 +143,16 @@ export type SchemaState = 'ok' | 'drift' | 'unknown';
 const CACHE_MS = 60_000;
 
 /**
+ * 'unknown' fails readiness (routes/api/health.ts), so it is kept for seconds,
+ * not the full minute: one failed catalog read should not hold /api/health at
+ * 503 for sixty seconds, nor outlast scripts/deploy.sh's sixty-second poll.
+ * A retry this soon is safe because no comparison starts while an abandoned
+ * one is pending (see `outstanding`): a stuck database still costs one
+ * connection, and the retry answers 'unknown' without touching it.
+ */
+const UNKNOWN_CACHE_MS = 10_000;
+
+/**
  * Every concurrent /api/health request awaits the same comparison, so one hung
  * pool connect or catalog read would hang them all. Past this, the answer is
  * 'unknown' -- cached like any other, so a stuck database is not asked again
@@ -173,7 +183,9 @@ export function schemaState(
     timeoutMs?: number;
   } = {},
 ): Promise<SchemaState> {
-  if (cached && now - cached.at < CACHE_MS) return Promise.resolve(cached.state);
+  if (cached && now - cached.at < (cached.state === 'unknown' ? UNKNOWN_CACHE_MS : CACHE_MS)) {
+    return Promise.resolve(cached.state);
+  }
   inflight ??= (async () => {
     let state: SchemaState;
     let timer: ReturnType<typeof setTimeout> | undefined;

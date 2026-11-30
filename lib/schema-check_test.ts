@@ -67,6 +67,21 @@ Deno.test('the timeout answer is cached, so a stuck database is not asked again 
   }
 });
 
+Deno.test('a failed comparison is asked again after seconds, so one bad read does not fail readiness for a minute', async () => {
+  const t0 = fresh();
+  let calls = 0;
+  const failing = () => {
+    calls++;
+    return Promise.reject(new Error('down'));
+  };
+  assertEquals(await schemaState(t0, { check: failing }), 'unknown');
+  // Inside the short window the cached answer is served.
+  assertEquals(await schemaState(t0 + 5_000, { check: failing }), 'unknown');
+  assertEquals(calls, 1);
+  // Past it, a recovered database is seen well before the minute is up.
+  assertEquals(await schemaState(t0 + 11_000, { check: () => Promise.resolve(clean) }), 'ok');
+});
+
 Deno.test('a hung comparison is never joined by another, so it holds one pool connection at most', async () => {
   // The pool has 10 connections (lib/db.ts). If each cache expiry started a
   // fresh comparison while earlier ones still hung, ten minutes of a stuck

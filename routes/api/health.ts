@@ -10,6 +10,13 @@
  * goes red: in September 2026 a skipped migration left this endpoint saying ok
  * while every PDF request failed for a week. The response never names what is
  * missing -- this endpoint is public; scripts/check-schema.ts shows the names.
+ *
+ * `unknown` (the comparison failed or timed out) also answers 503. It used to
+ * answer 200 on the grounds that the database had answered SELECT NOW(); but
+ * "could not tell" is not "ok", and a readiness check that passes when it
+ * could not look is the same blind spot the drift check was written to close.
+ * lib/schema-check.ts retries an unknown answer after seconds, not a minute,
+ * so a single failed catalog read does not hold readiness down.
  */
 
 import { Handlers } from '$fresh/server.ts';
@@ -44,19 +51,19 @@ export const handler: Handlers = {
         return rows[0];
       });
 
-      // Never throws: a failed comparison is 'unknown', which is reported but
-      // does not by itself fail the check -- the database answered.
+      // Never throws: a failed comparison is 'unknown'. Only a confirmed 'ok'
+      // is ready; drift and unknown both answer 503, and the body says which.
       const schema = await (schemaForTesting.current ?? realSchemaState)();
-      const drift = schema === 'drift';
+      const ready = schema === 'ok';
 
       return new Response(
         JSON.stringify({
-          status: drift ? 'degraded' : 'ok',
+          status: ready ? 'ok' : 'degraded',
           databaseTime: result.now.toISOString(),
           schema,
         }),
         {
-          status: drift ? 503 : 200,
+          status: ready ? 200 : 503,
           headers: { 'Content-Type': 'application/json' },
         },
       );
