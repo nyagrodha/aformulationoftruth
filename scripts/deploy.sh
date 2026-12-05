@@ -19,8 +19,8 @@
 #   3. only on a clean check, fast-forward the live tree
 #   4. restart (Fresh fixes its routes and static-file map at boot, so a pull
 #      without a restart serves the old code, or truncated bodies)
-#   5. poll /api/health and judge it by curl's exit status and the JSON, not
-#      the status line: Fresh can send 200 and then abort the body
+#   5. require a complete HTTP 200 with confirmed health and schema readiness.
+#      Fresh can send 200 and then abort the body, so the status alone is not enough.
 #
 # A failed check in step 2 leaves the live tree exactly as it was. Had the check
 # run after the pull instead, the service would keep running old code over a new
@@ -38,6 +38,17 @@ SERVICE="${SERVICE:-aformulationoftruth-fresh.service}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:7268/api/health}"
 
 cd "$APP_DIR"
+
+for tool in curl jq; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "[deploy] $tool is required to verify readiness. Nothing was changed." >&2
+    exit 1
+  fi
+done
+if [ ! -r /proc/uptime ]; then
+  echo "[deploy] /proc/uptime is required to time the readiness poll. Nothing was changed." >&2
+  exit 1
+fi
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "[deploy] tracked files are modified in $APP_DIR; refusing to deploy over them" >&2
@@ -86,19 +97,71 @@ case "$check" in
     ;;
 esac
 
-git merge --ff-only --quiet "$incoming"
-sudo systemctl restart "$SERVICE"
+health_body="$(mktemp "$staged/.deploy-health.XXXXXX")"
 
-for _ in $(seq 1 30); do
-  sleep 2
-  if body="$(curl --silent --show-error --max-time 5 "$HEALTH_URL" 2>/dev/null)" &&
-    printf '%s' "$body" | grep -q '"status":"ok"'; then
-    echo "[deploy] ${incoming:0:7} is live and healthy"
-    exit 0
+rollback_hint() {
+  if [ "$current" != "$incoming" ]; then
+    printf '[deploy] manual code rollback (verify the prior revision and schema first): git -C %q reset --hard %q && sudo systemctl restart %q\n' \
+      "$APP_DIR" "$current" "$SERVICE" >&2
+  else
+    echo "[deploy] no revision changed on this run. Use the previous known-good revision from the original deployment record if a code rollback is needed." >&2
+  fi
+}
+
+if [ "$current" != "$incoming" ]; then
+  git merge --ff-only --quiet "$incoming"
+fi
+if ! sudo systemctl restart "$SERVICE"; then
+  echo "[deploy] restart of $SERVICE failed at ${incoming:0:7}." >&2
+  rollback_hint
+  exit 1
+fi
+
+# Linux monotonic uptime is not affected by wall-clock corrections. Use its
+# centisecond resolution so both sleep and curl can be clipped to the deadline.
+uptime_cs() {
+  local uptime
+  read -r uptime _ </proc/uptime
+  printf '%s\n' "$((10#${uptime%.*} * 100 + 10#${uptime#*.}))"
+}
+
+budget_cs=6000
+interval_cs=200
+request_cs=500
+deadline=$(( $(uptime_cs) + budget_cs ))
+last_result='no probe completed'
+while (( (remaining = deadline - $(uptime_cs)) > 0 )); do
+  delay=$(( remaining < interval_cs ? remaining : interval_cs ))
+  printf -v seconds '%d.%02d' "$((delay / 100))" "$((delay % 100))"
+  sleep "$seconds"
+
+  remaining=$(( deadline - $(uptime_cs) ))
+  (( remaining > 0 )) || break
+  limit=$(( remaining < request_cs ? remaining : request_cs ))
+  printf -v seconds '%d.%02d' "$((limit / 100))" "$((limit % 100))"
+  # Disable .curlrc, keep the HTTP code separate, and discard failed transfers.
+  if http_code="$(curl -q --silent --show-error --max-time "$seconds" \
+    --output "$health_body" --write-out '%{http_code}' -- "$HEALTH_URL" 2>/dev/null)"; then
+    if ! readiness="$(jq -ers '
+      select(length == 1) | .[0] | objects |
+      if .status == "ok" and .schema == "ok" then "body reports ready"
+      elif .schema == "drift" then "schema drift"
+      elif .schema == "unknown" then "schema unknown"
+      else "readiness not confirmed" end
+    ' "$health_body" 2>/dev/null)"; then
+      readiness='invalid health JSON'
+    fi
+    last_result="HTTP $http_code ($readiness)"
+    if [ "$http_code" = 200 ] && [ "$readiness" = 'body reports ready' ] &&
+      (( $(uptime_cs) < deadline )); then
+      echo "[deploy] ${incoming:0:7} is live and healthy"
+      exit 0
+    fi
+  else
+    last_result="curl exit $?"
   fi
 done
 
-echo "[deploy] ${incoming:0:7} was deployed but $HEALTH_URL is not ok after 60 s:" >&2
-printf '%s\n' "${body:-<no response>}" >&2
-echo "[deploy] to roll back: git -C $APP_DIR reset --hard ${current:0:7} && sudo systemctl restart $SERVICE" >&2
+echo "[deploy] ${incoming:0:7} is not ready after $((budget_cs / 100)) s at $HEALTH_URL ($last_result)." >&2
+rollback_hint
 exit 1
