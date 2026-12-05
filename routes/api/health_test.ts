@@ -65,8 +65,16 @@ Deno.test('schema drift: the public body names no table and no column', async ()
   assertEquals(Object.keys(JSON.parse(text)).sort(), ['databaseTime', 'schema', 'status']);
 });
 
-Deno.test('schema unknown: reported, but the database answered, so still 200', async () => {
+Deno.test('schema unknown: 503 and status degraded, because "could not tell" is not ready', async () => {
   const { status, text } = await health('unknown');
-  assertEquals(status, 200);
+  assertEquals(status, 503);
+  assertEquals(JSON.parse(text).status, 'degraded');
   assertStringIncludes(text, '"schema":"unknown"');
+});
+
+Deno.test('schema unknown: the body is told apart from drift, and deploy.sh does not read it as ok', async () => {
+  const { text } = await health('unknown');
+  assertEquals(JSON.parse(text).schema, 'unknown');
+  // scripts/deploy.sh passes on this exact substring and nothing else.
+  assertEquals(text.includes('"status":"ok"'), false);
 });
