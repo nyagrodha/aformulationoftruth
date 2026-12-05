@@ -15,6 +15,14 @@ permissions:
   contents: read
 
 jobs:
+  deploy-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run isolated deployment regression tests
+        run: python3 tests/deploy_regression.py
+
   check:
     runs-on: ubuntu-latest
 
