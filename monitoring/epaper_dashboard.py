@@ -26,7 +26,7 @@ MARCEL_PORT = "2078"
 SYSTEM_API = "http://127.0.0.1:9191"
 SITE_API = "http://localhost:8393"
 API_USER = "gagan"
-API_PASS = "***REMOVED***"
+API_PASS = os.environ["EPAPER_API_PASS"]  # never hard-code: this repository is public
 WG_CONF = "/etc/wireguard/wg0.conf"
 CADDY_LOG = "/var/log/caddy/access.log"
 
