@@ -24,7 +24,7 @@
 import { Handlers, PageProps } from '$fresh/server.ts';
 import { verifyQuestionnaireJWT } from '../../lib/jwt.ts';
 import { hashResumeToken } from '../../lib/crypto.ts';
-import { getSessionById } from '../../lib/questionnaire-session.ts';
+import { getOpenOrFinishedSession } from '../../lib/questionnaire-session.ts';
 import { increment } from '../../lib/metrics.ts';
 
 interface VerifyData {
@@ -83,8 +83,9 @@ export const handler: Handlers<VerifyData> = {
         });
       }
 
-      // Step 4: Verify session exists and is active
-      const session = await getSessionById(sessionId);
+      // Step 4: Verify session exists and was not replaced by a newer one.
+      // A finished one passes: /questionnaire sends it on to /completion.
+      const session = await getOpenOrFinishedSession(sessionId);
       if (!session) {
         increment('errors.4xx');
         increment('auth.verify.session_not_found');

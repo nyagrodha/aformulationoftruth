@@ -98,3 +98,31 @@ export function canonicalizeAnswers(
 
   return canonical;
 }
+
+/**
+ * How a stored question order is presented.
+ *
+ * The stored order IS the presentation order, whole. generateQuestionOrder()
+ * already leaves Q0 and Q1 out when the gate answered them, so slicing two
+ * entries off the front (as the questionnaire page used to) drops two real
+ * questions from every session.
+ *
+ * What varies is how many questions were answered before this order begins,
+ * which "question N of 35" has to count back in.
+ */
+export function presentationOrder(
+  orderString: string,
+): { order: number[]; answeredAtGate: number; total: number } {
+  const order = parseQuestionOrder(orderString);
+  const answeredAtGate = order.length === 33 ? 2 : 0;
+  return { order, answeredAtGate, total: answeredAtGate + order.length };
+}
+
+/**
+ * Where in the order the question named by a submitted form sits, or -1 when
+ * the form names none, or one this session was never given.
+ */
+export function submittedPosition(order: number[], value: unknown): number {
+  if (typeof value !== 'string' || !/^\d{1,2}$/.test(value)) return -1;
+  return order.indexOf(Number(value));
+}

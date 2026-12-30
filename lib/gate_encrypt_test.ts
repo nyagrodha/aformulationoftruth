@@ -114,11 +114,17 @@ Deno.test({
 });
 
 Deno.test('questionnaire answers import the fail-closed client, not the retired one', async () => {
-  const source = await Deno.readTextFile(new URL('../routes/api/questions/answer.ts', import.meta.url));
-  assert(
-    source.includes("from '../../../lib/gate_encrypt.ts'"),
-    'Q2–Q34 must use the same client as the gate',
-  );
-  assert(!source.includes('gate-client'), 'the retired client must not be imported');
-  assert(source.includes('status: 503'), 'a failed store must refuse, not advance the session');
+  const shared = await Deno.readTextFile(new URL('./answers.ts', import.meta.url));
+  assert(shared.includes("from './gate_encrypt.ts'"), 'Q2–Q34 must use the same client as the gate');
+  assert(!shared.includes('gate-client'), 'the retired client must not be imported');
+
+  // Both callers store through it, and both refuse when it throws.
+  const endpoint = await Deno.readTextFile(new URL('../routes/api/questions/answer.ts', import.meta.url));
+  assert(endpoint.includes("from '../../../lib/answers.ts'"));
+  assert(endpoint.includes('status: 503'), 'a failed store must refuse, not advance the session');
+
+  const page = await Deno.readTextFile(new URL('../routes/questionnaire.tsx', import.meta.url));
+  assert(page.includes("from '../lib/answers.ts'"));
+  assert(page.includes('notStored(503'), 'a failed store must refuse, not advance the session');
+  assert(!page.includes('fetch('), 'the page must not go through its own HTTP API');
 });

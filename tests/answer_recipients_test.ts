@@ -5,7 +5,7 @@
  */
 
 import { assert, assertEquals } from 'https://deno.land/std@0.208.0/assert/mod.ts';
-import { recipientsForSession } from '../routes/api/questions/answer.ts';
+import { recipientsForSession } from '../lib/answers.ts';
 
 const breakglass = () => 'age1breakglass';
 

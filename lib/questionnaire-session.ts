@@ -211,6 +211,27 @@ export async function getSessionById(
 }
 
 /**
+ * Get session by session_id (hash), unless a newer one replaced it.
+ *
+ * completed_at is stamped for two unrelated reasons: the last question was
+ * passed, or the same address started again and createQuestionnaireSession()
+ * retired the older session. Only the first is a finish, and its position is
+ * at the end of its order. Someone who finished must still be recognised, so
+ * that their link leads to /completion instead of "session not found"; a
+ * replaced session stays closed.
+ *
+ * @param sessionId - HMAC hash of opaque token
+ * @returns Session if it is open or finished, null if absent or replaced
+ */
+export async function getOpenOrFinishedSession(
+  sessionId: string,
+): Promise<QuestionnaireSession | null> {
+  const session = await getSessionRecord(sessionId);
+  if (!session?.completedAt) return session;
+  return session.currentIndex >= parseQuestionOrder(session.questionOrder).length ? session : null;
+}
+
+/**
  * Find active session by email hash.
  * Used when user requests new magic link (resume scenario).
  *
@@ -290,7 +311,10 @@ export async function updateSessionProgress(
   await withConnection(async (client) => {
     await client.queryObject(
       `UPDATE fresh_questionnaire_sessions
-       SET answered_questions = array_append(answered_questions, $1),
+       SET answered_questions = CASE
+             WHEN $1::int = ANY(answered_questions) THEN answered_questions
+             ELSE array_append(answered_questions, $1::int)
+           END,
            current_index = $2,
            updated_at = NOW()
        WHERE session_id = $3`,
@@ -325,16 +349,21 @@ export async function updateSessionIndex(
  * Mark session as completed.
  * Called when user finishes all questions.
  *
+ * Recorded once: a repeated call leaves the first completed_at alone.
+ *
  * @param sessionId - Session identifier
+ * @returns true if this call recorded the finish
  */
-export async function completeSession(sessionId: string): Promise<void> {
-  await withConnection(async (client) => {
-    await client.queryObject(
+export async function completeSession(sessionId: string): Promise<boolean> {
+  return await withConnection(async (client) => {
+    const { rows } = await client.queryObject<{ session_id: string }>(
       `UPDATE fresh_questionnaire_sessions
        SET completed_at = NOW(), updated_at = NOW()
-       WHERE session_id = $1`,
+       WHERE session_id = $1 AND completed_at IS NULL
+       RETURNING session_id`,
       [sessionId],
     );
+    return rows.length > 0;
   });
 }
 

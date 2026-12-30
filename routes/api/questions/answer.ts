@@ -31,14 +31,12 @@ import { verifyQuestionnaireJWT } from '../../../lib/jwt.ts';
 import {
   completeSession,
   getSessionByToken,
-  getSessionPubkey,
   updateSessionIndex,
   updateSessionProgress,
 } from '../../../lib/questionnaire-session.ts';
 import { parseQuestionOrder } from '../../../lib/questionnaire.ts';
 import { increment } from '../../../lib/metrics.ts';
-import { storeEncryptedAnswer } from '../../../lib/gate_encrypt.ts';
-import { breakglassRecipient } from '../../../lib/session-keys.ts';
+import { recordAnswer } from '../../../lib/answers.ts';
 
 // Proust questionnaire questions (canonical order, indices 0-34)
 const QUESTIONS = [
@@ -84,38 +82,6 @@ const AnswerSchema = z.object({
   answer: z.string().max(20000),
   skipped: z.boolean(),
 });
-
-/**
- * Recipients for a session's answers.
- *
- * A session minted after per-session keys shipped always has a pubkey --
- * gate-submit fails closed, so one cannot exist without it -- and its answers
- * go to that key plus the offline break-glass key.
- *
- * A NULL pubkey means the session predates this feature. Those return an empty
- * list, which storeEncryptedAnswer sends as `recipients: []` and the gate reads
- * as "use my configured default": exactly the behaviour the session started
- * under. Throwing instead would break every questionnaire in flight at deploy
- * time, mid-run, at whichever question the respondent happened to be on.
- *
- * Such sessions stay readable by the global identity and simply never become
- * PDF-eligible -- /api/responses/deliver checks session_pubkey before offering
- * a copy, so nobody is promised a document that cannot be rendered.
- *
- * This branch is temporary. `sessions.legacy_recipients` counts every use; once
- * it reads zero for longer than a session can live, delete the branch and make
- * a missing pubkey an error again.
- */
-export function recipientsForSession(sessionPubkey: string | null, breakglass: () => string): string[] {
-  if (!sessionPubkey) {
-    increment('sessions.legacy_recipients');
-    return [];
-  }
-  // A thunk, not a string: breakglassRecipient() throws when unconfigured, and
-  // an eagerly-evaluated argument would throw on the legacy path too -- turning
-  // a missing env var into a failure for sessions that never needed the key.
-  return [sessionPubkey, breakglass()];
-}
 
 function getCookie(cookieHeader: string | null, name: string): string | null {
   if (!cookieHeader) return null;
@@ -322,22 +288,14 @@ export const handler: Handlers = {
 
     const { questionIndex, answer, skipped } = parsed.data;
 
-    // Store answer via Rust Gate (age-encrypted).
-    //
-    // Recipients are resolved per session: the respondent's own key plus the
-    // offline break-glass key, so only they (via Romania) and a deliberate
-    // recovery ceremony can ever read it. A session predating this feature
-    // resolves to [], which the gate reads as its configured default.
-    const sessionPubkey = await getSessionPubkey(session.sessionId);
-
+    // Store answer via Rust Gate (age-encrypted). See lib/answers.ts.
     try {
-      await storeEncryptedAnswer({
+      await recordAnswer({
         sessionId: session.sessionId,
         questionText: QUESTIONS[questionIndex] || `Question ${questionIndex}`,
         questionIndex,
-        answer: skipped ? '' : answer,
+        answer,
         skipped,
-        recipients: recipientsForSession(sessionPubkey, breakglassRecipient),
       });
     } catch {
       // Category only — the thrown error must never be logged; it can carry
