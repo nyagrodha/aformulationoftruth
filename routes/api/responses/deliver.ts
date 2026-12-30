@@ -177,9 +177,8 @@ export const handler: Handlers = {
 
     try {
       // getSessionRecord, not getSessionByToken: the latter drops finished
-      // sessions, and everyone who reaches this form has finished. Today that
-      // only works because the form path never stamps completed_at (it serves
-      // 31 of 33 questions); the day it does, every copy would be "not found".
+      // sessions, and everyone who reaches this form has finished, so every
+      // copy would be "not found".
       const session = await getSessionRecord(await hashResumeToken(resumeToken));
       if (!session || Date.now() - session.updatedAt.getTime() > 30 * 86400_000) {
         increment('errors.4xx');

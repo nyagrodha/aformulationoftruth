@@ -101,6 +101,8 @@ jobs:
       # written in a style the drift parser cannot read fails here rather than
       # quietly shrinking what /api/health and scripts/check-schema.ts expect.
       # It also holds the guard against a new duplicate migration number.
+      # questionnaire_answers_test guards that every question is served and that
+      # an answer that was not stored comes back; its database half is opt-in.
       # health_test stubs the database; tests/schema_check_test.ts is the
       # opt-in integration half and, like delivery_queue_test, is not listed.
       - name: Test
@@ -116,6 +118,7 @@ jobs:
             lib/schema-expectations_test.ts \
             lib/schema-check_test.ts \
             routes/api/health_test.ts \
+            tests/questionnaire_answers_test.tsx \
             routes/shop_test.tsx \
             routes/about_test.tsx \
             routes/messenger_test.tsx \

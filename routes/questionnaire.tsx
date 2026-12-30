@@ -12,8 +12,15 @@
 
 import { Handlers, PageProps } from '$fresh/server.ts';
 import { verifyQuestionnaireJWT } from '../lib/jwt.ts';
-import { getSessionById, updateSessionIndex, updateSessionProgress } from '../lib/questionnaire-session.ts';
-import { parseQuestionOrder } from '../lib/questionnaire.ts';
+import {
+  completeSession,
+  getOpenOrFinishedSession,
+  type QuestionnaireSession,
+  updateSessionIndex,
+  updateSessionProgress,
+} from '../lib/questionnaire-session.ts';
+import { presentationOrder, submittedPosition } from '../lib/questionnaire.ts';
+import { recordAnswer } from '../lib/answers.ts';
 import { increment } from '../lib/metrics.ts';
 import TipJar from '../components/TipJar.tsx';
 import { WordmarkGlyphs } from '../components/Wordmark.tsx';
@@ -59,14 +66,54 @@ const QUESTIONS = [
   'What is your motto?',
 ];
 
-interface QuestionnaireData {
+export interface QuestionnaireData {
   authenticated: boolean;
   sessionId: string;
   questionOrder: number[];
   currentIndex: number;
+  /** Canonical index (0-34) of the question shown; the form sends it back. */
+  questionId: number;
   currentQuestion: string;
   questionNumber: number;
   totalQuestions: number;
+  /** Why this page came back instead of the next question. */
+  notice?: keyof typeof NOTICES;
+  /** What the visitor had written, put back in the box alongside a notice. */
+  draft?: string;
+}
+
+/** Shown when a submission was not stored. `kept` is added when there is text to keep. */
+export const NOTICES = {
+  unsaved: {
+    text: 'That could not be saved, and your place has not moved. Please try again.',
+    kept: 'What you wrote is still in the box below.',
+  },
+  outdated: {
+    text: 'That page was out of date, so nothing was saved. This is the question you are on now.',
+    kept: 'What you wrote is still in the box below. Check that it belongs to this question.',
+  },
+};
+
+/** The page's data for the question at `position` in this session's order. */
+function questionAt(session: QuestionnaireSession, position: number): QuestionnaireData {
+  const { order, answeredAtGate, total } = presentationOrder(session.questionOrder);
+  const questionId = order[position];
+  return {
+    authenticated: true,
+    sessionId: session.sessionId,
+    questionOrder: order,
+    currentIndex: position,
+    questionId,
+    currentQuestion: QUESTIONS[questionId],
+    questionNumber: answeredAtGate + position + 1,
+    totalQuestions: total,
+  };
+}
+
+/** Record the finish, once, and go to the completion page. */
+async function finish(session: QuestionnaireSession): Promise<Response> {
+  if (await completeSession(session.sessionId)) increment('questionnaire.completed');
+  return new Response(null, { status: 302, headers: { Location: '/completion' } });
 }
 
 function getCookie(cookieHeader: string | null, name: string): string | null {
@@ -101,7 +148,7 @@ export const handler: Handlers<QuestionnaireData> = {
     }
 
     // Get session from database using session_id from JWT
-    const session = await getSessionById(jwtPayload.session_id);
+    const session = await getOpenOrFinishedSession(jwtPayload.session_id);
     if (!session) {
       console.log('[questionnaire] Session not found, redirecting to login');
       return new Response(null, {
@@ -110,37 +157,14 @@ export const handler: Handlers<QuestionnaireData> = {
       });
     }
 
-    // Parse question order from session
-    const questionOrder = parseQuestionOrder(session.questionOrder);
-
-    // Questions 2-34 (33 questions total after gate)
-    const remainingQuestions = questionOrder.slice(2);
-    const totalQuestions = remainingQuestions.length;
-    const currentIndex = session.currentIndex;
-
-    // Check if completed
-    if (currentIndex >= totalQuestions) {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: '/completion' },
-      });
+    // Passed the last question
+    if (session.currentIndex >= presentationOrder(session.questionOrder).order.length) {
+      return await finish(session);
     }
-
-    const questionNum = remainingQuestions[currentIndex];
-    const currentQuestion = QUESTIONS[questionNum];
-    const overallNum = currentIndex + 3; // +2 for gate questions, +1 for 1-indexing
 
     increment('questionnaire.viewed');
 
-    return ctx.render({
-      authenticated: true,
-      sessionId: session.sessionId,
-      questionOrder: remainingQuestions,
-      currentIndex,
-      currentQuestion,
-      questionNumber: overallNum,
-      totalQuestions: 35, // Total including gate questions
-    });
+    return ctx.render(questionAt(session, session.currentIndex));
   },
 
   async POST(req, ctx) {
@@ -173,7 +197,7 @@ export const handler: Handlers<QuestionnaireData> = {
     }
 
     // Get session from database
-    const session = await getSessionById(jwtPayload.session_id);
+    const session = await getOpenOrFinishedSession(jwtPayload.session_id);
     if (!session) {
       console.log('[questionnaire] POST for unknown session, redirecting to login');
       return new Response(null, {
@@ -187,66 +211,77 @@ export const handler: Handlers<QuestionnaireData> = {
     const answer = formData.get('answer')?.toString() || '';
     const action = formData.get('action')?.toString() || 'continue';
 
-    const questionOrder = parseQuestionOrder(session.questionOrder);
-    const remainingQuestions = questionOrder.slice(2);
-    const currentIndex = session.currentIndex;
-    const questionNum = remainingQuestions[currentIndex];
+    const { order } = presentationOrder(session.questionOrder);
+
+    // The form names the question it was showing. The saved position alone is
+    // not enough: after a double press, or the browser's own Back button, it is
+    // already past the question this text answers, and the text would be filed
+    // under the next one.
+    const position = submittedPosition(order, formData.get('question'));
 
     // Back navigation: step to the previous question without storing anything.
     // Answers are age-encrypted at rest, so the field is not pre-filled —
     // returning to a question means re-answering it. Guarded at index 0.
-    if (action === 'back') {
-      const prevIndex = Math.max(0, currentIndex - 1);
-      await updateSessionIndex(session.sessionId, prevIndex);
+    // Not for a finished session: moving its position would reopen it.
+    if (action === 'back' && !session.completedAt) {
+      const from = position === -1 ? session.currentIndex : position;
+      await updateSessionIndex(session.sessionId, Math.max(0, from - 1));
       return new Response(null, {
         status: 302,
         headers: { Location: '/questionnaire' },
       });
     }
 
-    // Store the answer
+    if (action === 'back' || (position === -1 && session.currentIndex >= order.length)) {
+      return await finish(session);
+    }
+
+    const notStored = (status: number, at: number, notice: keyof typeof NOTICES) =>
+      ctx.render(
+        { ...questionAt(session, at), notice, draft: action === 'skip' ? '' : answer },
+        { status, headers: { 'Cache-Control': 'no-store' } },
+      );
+
+    // A page opened before this field existed, or altered since: which question
+    // the text answers is unknown, so ask rather than guess.
+    if (position === -1) {
+      return notStored(409, session.currentIndex, 'outdated');
+    }
+
+    const questionId = order[position];
     const skipped = action === 'skip' || answer.trim() === '';
+    const nextIndex = Math.max(session.currentIndex, position + 1);
 
+    // Store, then advance, and only if it was stored.
     try {
-      // Store answer via API
-      const baseUrl = new URL(req.url).origin;
-      const storeRes = await fetch(`${baseUrl}/api/questions/answer`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Cookie': `jwt=${jwtToken}`,
-        },
-        body: JSON.stringify({
-          questionIndex: questionNum,
-          answer: skipped ? '' : answer,
+      // Going back and then skipping forward again must not wipe the answer
+      // already kept for a question: the box is empty because answers cannot be
+      // read back here, not because the visitor cleared it.
+      const keepStored = skipped && session.answeredQuestions.includes(questionId);
+      if (!keepStored) {
+        await recordAnswer({
+          sessionId: session.sessionId,
+          questionIndex: questionId,
+          questionText: QUESTIONS[questionId],
+          answer,
           skipped,
-        }),
-      });
-
-      if (!storeRes.ok) {
-        console.error('[questionnaire] Failed to store response:', await storeRes.text());
+        });
       }
+
+      if (skipped) {
+        await updateSessionIndex(session.sessionId, nextIndex);
+      } else {
+        await updateSessionProgress(session.sessionId, questionId, nextIndex);
+        increment('questionnaire.answered');
+      }
+
+      if (nextIndex >= order.length) return await finish(session);
     } catch {
+      // Category only: the thrown error must never be logged; it can carry the
+      // answer. Trying again is safe, since storing replaces.
       increment('errors.5xx');
-      console.error('[questionnaire] Error storing response');
-    }
-
-    // Advance to next question
-    const nextIndex = currentIndex + 1;
-
-    // Update session progress in database
-    if (skipped) {
-      await updateSessionIndex(session.sessionId, nextIndex);
-    } else {
-      await updateSessionProgress(session.sessionId, questionNum, nextIndex);
-    }
-
-    // Check if completed
-    if (nextIndex >= remainingQuestions.length) {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: '/completion' },
-      });
+      console.error('[questionnaire] Submission not stored; session not advanced');
+      return notStored(503, position, 'unsaved');
     }
 
     // Redirect back to questionnaire (will show next question)
@@ -258,7 +293,8 @@ export const handler: Handlers<QuestionnaireData> = {
 };
 
 export default function QuestionnairePage({ data }: PageProps<QuestionnaireData>) {
-  const { currentIndex, currentQuestion, questionNumber, totalQuestions } = data;
+  const { currentIndex, questionId, currentQuestion, questionNumber, totalQuestions, draft } = data;
+  const notice = data.notice && NOTICES[data.notice];
 
   // Each question is labeled by its numeral in Tamil script — except question 5,
   // which is rendered in Kannada. Positional conversion through a per-script digit
@@ -373,6 +409,12 @@ export default function QuestionnairePage({ data }: PageProps<QuestionnaireData>
             font-size: 0.85rem;
             color: #555;
             margin-bottom: 2rem;
+          }
+          .notice {
+            font-size: 0.95rem;
+            line-height: 1.6;
+            color: #ffb27a;
+            margin-bottom: 1.5rem;
           }
           .answer-form {
             display: flex;
@@ -517,12 +559,21 @@ export default function QuestionnairePage({ data }: PageProps<QuestionnaireData>
               Take your time. There are no right answers, only honest ones.
             </p>
 
+            {notice && (
+              <p class='notice' role='alert'>
+                {draft ? `${notice.text} ${notice.kept}` : notice.text}
+              </p>
+            )}
+
             <form method='POST' action='/questionnaire' class='answer-form'>
+              <input type='hidden' name='question' value={questionId} />
               <textarea
                 name='answer'
+                maxLength={20000}
                 placeholder='Take your time...'
                 aria-label='Your answer'
               >
+                {draft}
               </textarea>
 
               <div class='button-group'>
